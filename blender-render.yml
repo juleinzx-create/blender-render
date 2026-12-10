@@ -1,0 +1,128 @@
+name: Blender Render (frame chunks)
+
+on:
+  push:
+    branches: [main]
+    paths: ["scene.blend", ".github/workflows/blender-render.yml"]
+  workflow_dispatch:
+    inputs:
+      blend_file:
+        description: "Path to .blend file in the repo"
+        required: true
+        default: "scene.blend"
+      frame_start:
+        description: "First frame"
+        required: true
+        default: "1"
+      frame_end:
+        description: "Last frame"
+        required: true
+        default: "150"
+      chunks:
+        description: "Parallel jobs to split frames across (max 20 on Free)"
+        required: true
+        default: "10"
+      samples:
+        description: "Samples (Cycles samples / Eevee TAA samples; lower = faster)"
+        required: true
+        default: "64"
+      engine:
+        description: "Render engine"
+        required: true
+        default: "CYCLES"
+        type: choice
+        options: ["CYCLES", "BLENDER_EEVEE"]
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.split.outputs.matrix }}
+    steps:
+      - id: split
+        run: |
+          python3 - << 'PY'
+          import json, os
+          start = int("${{ inputs.frame_start || '1' }}")
+          end = int("${{ inputs.frame_end || '150' }}")
+          chunks = max(1, min(20, int("${{ inputs.chunks || '10' }}")))
+          total = end - start + 1
+          per = (total + chunks - 1) // chunks
+          jobs = []
+          s = start
+          while s <= end:
+              e = min(end, s + per - 1)
+              jobs.append({"start": s, "end": e})
+              s = e + 1
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": jobs}) + "\n")
+          print(jobs)
+          PY
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq blender libegl1 libgl1-mesa-dri libglx-mesa0 > /dev/null
+          blender --version | head -1
+      - name: Generate test scene if missing
+        run: |
+          if [ ! -f "${{ inputs.blend_file || 'scene.blend' }}" ]; then
+            blender -b --python make-test-scene.py 2>&1 | tail -1
+          fi
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        run: |
+          mkdir -p frames
+          LIBGL_ALWAYS_SOFTWARE=1 blender -b "${{ inputs.blend_file || 'scene.blend' }}" \
+            --python-expr "
+          import bpy
+          s = bpy.context.scene
+          s.render.engine = '${{ inputs.engine || 'BLENDER_EEVEE' }}'
+          if s.render.engine == 'CYCLES':
+              s.cycles.samples = int('${{ inputs.samples || '64' }}')
+              try:
+                  s.cycles.use_denoising = True
+              except Exception:
+                  pass  # Debian/Ubuntu Blender builds may lack OpenImageDenoiser
+              s.cycles.device = 'CPU'
+          else:
+              s.eevee.taa_render_samples = int('${{ inputs.samples || '32' }}')
+          s.render.resolution_percentage = 100
+          " \
+            -o frames/frame_#### -F PNG -s ${{ matrix.start }} -e ${{ matrix.end }} -a
+          ls frames | head
+      - name: Upload frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}-${{ matrix.end }}
+          path: frames/
+          retention-days: 7
+
+  collect:
+    needs: render
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble MP4 and publish frames to render-output branch
+        run: |
+          mkdir -p output/frames
+          find artifacts -name "*.png" -exec cp {} output/frames/ \;
+          echo "frames: $(ls output/frames | wc -l)"
+          ffmpeg -y -v error -framerate 30 -pattern_type glob -i "output/frames/frame_*.png" -c:v libx264 -pix_fmt yuv420p -r 30 -movflags +faststart output/render.mp4
+          cd output
+          git init -q
+          git checkout -q --orphan render-output
+          git add -A
+          git -c user.email=actions@github.com -c user.name="github-actions" commit -qm "Render output run ${{ github.run_id }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" render-output
